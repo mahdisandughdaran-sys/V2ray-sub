@@ -1,24 +1,26 @@
-import requests
+#!/usr/bin/env python3
+"""Build a small v2rayN subscription from public config lists."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import ipaddress
+import json
+import re
 import socket
 import ssl
+import sys
 import time
-import argparse
 import urllib.parse
-import base64
-import json
-import hashlib
-import ipaddress
-from functools import lru_cache
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 
-from rich.console import Console
-from rich.table import Table
-from rich.progress import Progress, BarColumn, TextColumn, TimeRemainingColumn
-from rich import print as rprint
-
-TIMEOUT = 4
-socket.setdefaulttimeout(TIMEOUT)
+TIMEOUT = 5
+MAX_DOWNLOAD = 8 * 1024 * 1024
+UA = "v2ray-sub-updater/1.1"
+SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
 
 SOURCES = [
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
@@ -28,178 +30,356 @@ SOURCES = [
     "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/all_configs.txt",
 ]
 
-@lru_cache(maxsize=2048)
-def resolve_ip(host: str) -> str:
-    try:
-        return socket.gethostbyname(host)
-    except:
-        return ""
 
-def is_ip(address: str) -> bool:
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def fetch(url: str) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        raw = resp.read(MAX_DOWNLOAD)
+    return raw.decode("utf-8", errors="ignore")
+
+
+def b64_bytes(data: str) -> bytes | None:
+    s = re.sub(r"\s+", "", data).replace("-", "+").replace("_", "/")
+    if len(s) < 8 or not re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+        return None
+    s += "=" * (-len(s) % 4)
     try:
-        ipaddress.ip_address(address)
+        return base64.b64decode(s, validate=False)
+    except Exception:
+        return None
+
+
+def b64_text(data: str) -> str | None:
+    raw = b64_bytes(data)
+    if not raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def extract_links(payload: str) -> list[str]:
+    payload = html.unescape(payload.strip().lstrip("\ufeff"))
+    decoded = b64_text(re.sub(r"\s+", "", payload))
+    if decoded and any(scheme in decoded for scheme in SCHEMES):
+        payload = decoded
+
+    found: list[str] = []
+    for line in payload.splitlines():
+        line = html.unescape(line.strip())
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith(SCHEMES):
+            inner = b64_text(line)
+            if not inner or not any(scheme in inner for scheme in SCHEMES):
+                continue
+            line = inner.strip()
+        for part in line.split():
+            if part.startswith(SCHEMES):
+                found.append(part)
+    return found
+
+
+def is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
         return True
     except ValueError:
         return False
 
-def fetch_all_configs():
-    console = Console()
-    all_links = set()
-    with Progress() as progress:
-        task = progress.add_task("[cyan]دانلود از منابع معتبر...", total=len(SOURCES))
-        for url in SOURCES:
+
+def public_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def allowed_host(host: str) -> bool:
+    host = host.strip().strip("[]")
+    if not host or host.lower() == "localhost" or "." not in host and ":" not in host:
+        return False
+    if is_ip(host):
+        return public_ip(host)
+    if len(host) > 253 or " " in host:
+        return False
+    return True
+
+
+def split_host_port(hostport: str, default: int = 443) -> tuple[str, int] | None:
+    hostport = urllib.parse.unquote(hostport.strip())
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            return None
+        host = hostport[1:end]
+        rest = hostport[end + 1 :]
+        if rest.startswith(":"):
             try:
-                r = requests.get(url, timeout=15)
-                r.raise_for_status()
-                for line in r.text.splitlines():
-                    line = line.strip()
-                    if line.startswith(('vless://', 'vmess://', 'trojan://')):
-                        all_links.add(line)
-                progress.update(task, advance=1)
-                rprint(f"[green]✓[/green] {url.split('/')[-1][:30]}... → پیدا شد")
-            except:
-                rprint(f"[red]✗[/red] {url.split('/')[-1][:30]}... رد شد")
-                progress.update(task, advance=1)
-    return list(all_links)
-
-def get_hash(link: str) -> str:
-    return hashlib.md5(link.encode('utf-8')).hexdigest()
-
-def parse_vless(link: str):
-    try:
-        parsed = urllib.parse.urlparse(link)
-        netloc = parsed.netloc or parsed.path.split('?')[0]
-        uuid, addr_port = netloc.split('@') if '@' in netloc else ('', netloc)
-        address, port = addr_port.rsplit(':', 1) if ':' in addr_port else (addr_port, 443)
-        query = urllib.parse.parse_qs(parsed.query)
-        remark = urllib.parse.unquote(parsed.fragment)[:40] if parsed.fragment else address
-        sni = query.get('sni', [address])[0]
-        security = query.get('security', ['tls'])[0]
-        return {'type': 'vless', 'address': address, 'port': int(port), 'remark': remark,
-                'sni': sni, 'security': security, 'full_link': link.strip(), 'hash': get_hash(link)}
-    except:
-        return None
-
-def parse_vmess(link: str):
-    try:
-        b64 = link[8:].split('#')[0].strip()
-        b64 += '=' * (-len(b64) % 4)
-        data = json.loads(base64.b64decode(b64).decode('utf-8', errors='ignore'))
-        address = data.get('add') or data.get('address')
-        port = int(data.get('port', 443))
-        remark = (link.split('#')[-1] if '#' in link else data.get('ps', 'VMess'))[:40]
-        sni = data.get('sni') or data.get('host') or address
-        security = data.get('tls', 'none')
-        return {'type': 'vmess', 'address': address, 'port': port, 'remark': remark,
-                'sni': sni, 'security': security, 'full_link': link.strip(), 'hash': get_hash(link)}
-    except:
-        return None
-
-def parse_trojan(link: str):
-    try:
-        link = link[9:]
-        if '#' in link:
-            link, remark = link.split('#', 1)
-            remark = urllib.parse.unquote(remark)[:40]
+                port = int(rest[1:].split("/")[0].split("?")[0])
+            except ValueError:
+                return None
         else:
-            remark = 'Trojan'
-        addr_port = link.split('@')[-1] if '@' in link else link
-        address, port = addr_port.rsplit(':', 1) if ':' in addr_port else (addr_port, 443)
-        return {'type': 'trojan', 'address': address, 'port': int(port), 'remark': remark,
-                'sni': address, 'security': 'tls', 'full_link': f"trojan://{link}#{remark}", 'hash': get_hash(link)}
-    except:
+            port = default
+        return host, port
+    hostport = hostport.split("/")[0].split("?")[0]
+    if hostport.count(":") == 1:
+        host, port_s = hostport.rsplit(":", 1)
+        try:
+            return host, int(port_s)
+        except ValueError:
+            return None
+    if ":" not in hostport and hostport:
+        return hostport, default
+    return None
+
+
+def endpoint(host: str, port: int, security: str, sni: str, link: str, kind: str) -> dict | None:
+    if not (1 <= port <= 65535) or not allowed_host(host):
         return None
+    return {
+        "link": link,
+        "type": kind,
+        "host": host,
+        "port": port,
+        "sni": sni or host,
+        "security": (security or "none").lower(),
+    }
 
-def test_config(config):
-    host = config['address']
-    port = config['port']
-    sni = config.get('sni', host)
-    security = config.get('security', 'tls')
-    
-    ip = host if is_ip(host) else resolve_ip(host)
-    if not ip:
-        return False, 9999, "❌ DNS Fail"
 
-    start = time.time()
+def parse_url_proxy(link: str, kind: str, default_security: str) -> dict | None:
+    parsed = urllib.parse.urlparse(link)
+    if "@" not in parsed.netloc:
+        return None
+    hostport = parsed.netloc.split("@", 1)[1]
+    hp = split_host_port(hostport)
+    if not hp:
+        return None
+    host, port = hp
+    query = urllib.parse.parse_qs(parsed.query)
+    security = (query.get("security") or [default_security])[0]
+    sni = (query.get("sni") or query.get("peer") or query.get("host") or [host])[0]
+    return endpoint(host, port, security, sni, link, kind)
+
+
+def parse_vmess(link: str) -> dict | None:
+    body = link[len("vmess://") :]
+    if "#" in body:
+        body = body.split("#", 1)[0]
+    body = body.strip()
+    if "@" in body:
+        return parse_url_proxy("vmess://" + body, "vmess", "none")
+
+    text = b64_text(body)
+    if not text:
+        return None
+    data = json.loads(text)
+    host = str(data.get("add") or "").strip()
+    port = int(data.get("port") or 0)
+    tls = str(data.get("tls") or "").lower()
+    if tls in {"tls", "xtls"}:
+        security = "tls"
+    elif tls == "reality":
+        security = "reality"
+    else:
+        security = "none"
+    sni = str(data.get("sni") or data.get("host") or host)
+    return endpoint(host, port, security, sni, link, "vmess")
+
+
+def parse_ss(link: str) -> dict | None:
+    body = link[len("ss://") :].split("#", 1)[0].strip()
+    if "@" in body:
+        _, hostport = body.rsplit("@", 1)
+        hp = split_host_port(hostport)
+    else:
+        text = b64_text(body)
+        if not text or "@" not in text:
+            return None
+        _, hostport = text.rsplit("@", 1)
+        hp = split_host_port(hostport)
+    if not hp:
+        return None
+    host, port = hp
+    return endpoint(host, port, "none", host, link, "ss")
+
+
+def parse_link(link: str) -> dict | None:
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(TIMEOUT)
-        sock.connect((ip, port))
-        
-        if security in ['tls', 'reality', 'xtls']:
-            ctx = ssl.create_default_context()
+        if link.startswith("vless://"):
+            return parse_url_proxy(link, "vless", "none")
+        if link.startswith("trojan://"):
+            return parse_url_proxy(link, "trojan", "tls")
+        if link.startswith("vmess://"):
+            return parse_vmess(link)
+        if link.startswith("ss://"):
+            return parse_ss(link)
+    except Exception:
+        return None
+    return None
+
+
+def canonical(cfg: dict) -> str:
+    return f"{cfg['type']}|{cfg['host'].lower()}|{cfg['port']}"
+
+
+def resolve_ip(host: str) -> str:
+    if is_ip(host):
+        return host if public_ip(host) else ""
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return ""
+    for info in infos:
+        ip = info[4][0]
+        if public_ip(ip):
+            return ip
+    return ""
+
+
+def probe(cfg: dict) -> tuple[bool, float]:
+    ip = resolve_ip(cfg["host"])
+    if not ip:
+        return False, 9999.0
+    start = time.perf_counter()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(TIMEOUT)
+    try:
+        sock.connect((ip, cfg["port"]))
+        if cfg["security"] in {"tls", "reality", "xtls"}:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            host_name = sni if sni and not is_ip(sni) else None
-            ssl_sock = ctx.wrap_socket(sock, server_hostname=host_name)
-            ssl_sock.close()
+            sni = cfg["sni"] if cfg["sni"] and not is_ip(str(cfg["sni"])) else None
+            wrapped = ctx.wrap_socket(sock, server_hostname=sni)
+            wrapped.close()
         else:
             sock.close()
-            
-        latency = round((time.time() - start) * 1000, 1)
-        return True, latency, "✅ سالم (TLS)" if security in ['tls', 'reality', 'xtls'] else "✅ سالم (TCP)"
+        return True, (time.perf_counter() - start) * 1000
     except Exception:
-        return False, 9999, "❌ Timeout/Dead"
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return False, 9999.0
 
-def main():
-    parser = argparse.ArgumentParser(description="🚀 V2Ray Master Scraper & Tester")
-    parser.add_argument("-t", "--threads", type=int, default=50, help="تعداد ترد (پیش‌فرض ۵۰)")
-    parser.add_argument("-m", "--max-latency", type=int, default=500, help="حداکثر پینگ مجاز (میلی‌ثانیه)")
-    parser.add_argument("-l", "--limit", type=int, default=1000, help="تعداد کانفیگ برای تست")
-    parser.add_argument("--all", action="store_true", help="تست کل کانفیگ‌ها")
+
+def self_test() -> None:
+    vless = parse_link(
+        "vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=tls&sni=example.com#hi"
+    )
+    assert vless and vless["port"] == 443 and vless["security"] == "tls"
+    trojan = parse_link("trojan://secret@1.1.1.1:8443?security=tls&sni=example.com#name")
+    assert trojan and trojan["port"] == 8443
+    vmess_raw = base64.b64encode(
+        json.dumps({"add": "1.1.1.1", "port": "2053", "ps": "a", "tls": "tls", "sni": "example.com"}).encode()
+    ).decode()
+    vmess = parse_link(f"vmess://{vmess_raw}")
+    assert vmess and vmess["port"] == 2053 and vmess["security"] == "tls"
+    blob = base64.b64encode(b"vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443?security=none#a\n").decode()
+    assert extract_links(blob)[0].startswith("vless://")
+    assert parse_link("vless://u@127.0.0.1:443") is None
+    assert parse_link("trojan://s@10.1.1.1:443") is None
+
+
+def write_outputs(links: list[str]) -> None:
+    plain = "\n".join(links) + "\n"
+    encoded = base64.b64encode(plain.encode("utf-8")).decode("ascii")
+    with open("good_configs.txt", "w", encoding="utf-8") as handle:
+        handle.write(plain)
+    with open("sub.txt", "w", encoding="utf-8") as handle:
+        handle.write(encoded + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build a v2rayN subscription")
+    parser.add_argument("--threads", type=int, default=30)
+    parser.add_argument("--limit", type=int, default=200, help="how many unique nodes to probe")
+    parser.add_argument("--keep", type=int, default=60, help="how many working nodes to publish")
+    parser.add_argument("--max-latency", type=int, default=900)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--all", action="store_true", help="probe a larger batch")
     args = parser.parse_args()
 
-    console = Console()
-    console.print("[bold magenta]🔥 V2Ray Master Pro 2026 — Auto Updater[/bold magenta]")
+    if args.all:
+        args.limit = max(args.limit, 400)
+        args.keep = max(args.keep, 80)
 
-    links = fetch_all_configs()
-    rprint(f"[bold cyan]📦 {len(links)} کانفیگ خام استخراج شد[/bold cyan]")
+    if args.self_test:
+        self_test()
+        log("self-test ok")
+        return 0
 
-    configs = []
-    seen = set()
+    links: list[str] = []
+    for url in SOURCES:
+        try:
+            got = extract_links(fetch(url))
+            log(f"ok  {len(got):5d}  {url}")
+            links.extend(got)
+        except Exception as exc:
+            log(f"fail {url} ({exc.__class__.__name__})")
+
+    configs: list[dict] = []
+    seen: set[str] = set()
+    pool_cap = max(args.limit, 1)
     for link in links:
-        for parse_func in [parse_vless, parse_vmess, parse_trojan]:
-            cfg = parse_func(link)
-            if cfg and cfg['hash'] not in seen:
-                seen.add(cfg['hash'])
-                configs.append(cfg)
-                break
+        cfg = parse_link(link)
+        if not cfg:
+            continue
+        key = canonical(cfg)
+        if key in seen:
+            continue
+        seen.add(key)
+        configs.append(cfg)
+        if len(configs) >= pool_cap:
+            break
 
-    if not args.all:
-        configs = configs[:args.limit]
-        rprint(f"[yellow]⚡ در حال تست روی {len(configs)} کانفیگ...[/yellow]")
+    log(f"unique nodes to probe: {len(configs)}")
+    if not configs:
+        log("no configs parsed; leaving existing files untouched")
+        return 0
 
-    results = []
-    good_links = []
-    
-    with Progress(TextColumn("[progress.description]{task.description}"), BarColumn(), TextColumn("[progress.percentage]{task.percentage:>3.0f}%"), TimeRemainingColumn()) as progress:
-        task = progress.add_task("[green]در حال اتک و تست پورت‌ها...", total=len(configs))
+    good: list[tuple[float, str]] = []
+    workers = max(1, min(args.threads, 60))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(probe, cfg): cfg for cfg in configs}
+        done = 0
+        total = len(futures)
+        for future in as_completed(futures):
+            done += 1
+            cfg = futures[future]
+            try:
+                ok, latency = future.result()
+            except Exception:
+                ok, latency = False, 9999.0
+            if ok and latency <= args.max_latency:
+                good.append((latency, cfg["link"]))
+            if done % 40 == 0 or done == total:
+                log(f"probed {done}/{total}  alive {len(good)}")
 
-        with ThreadPoolExecutor(max_workers=args.threads) as executor:
-            future_to_cfg = {executor.submit(test_config, cfg): cfg for cfg in configs}
-            for future in as_completed(future_to_cfg):
-                cfg = future_to_cfg[future]
-                try:
-                    success, lat, status = future.result()
-                    results.append({'remark': cfg['remark'], 'proto': cfg['type'].upper(), 'addr': f"{cfg['address']}:{cfg['port']}", 'lat': lat, 'status': status})
-                    if success and lat <= args.max_latency:
-                        good_links.append(cfg['full_link'])
-                except:
-                    pass
-                progress.update(task, advance=1)
+    good.sort(key=lambda item: item[0])
+    picked = [link for _, link in good[: max(args.keep, 1)]]
+    if not picked:
+        log("no working nodes; leaving existing files untouched")
+        return 0
 
-    if good_links:
-        with open("good_configs.txt", "w", encoding="utf-8") as f:
-            f.write("\n".join(good_links))
-        
-        b64_content = base64.b64encode("\n".join(good_links).encode('utf-8')).decode('utf-8')
-        with open("sub.txt", "w", encoding="utf-8") as f:
-            f.write(b64_content)
-            
-        rprint("\n[bold green]🎉 عملیات با موفقیت تمام شد![/bold green]")
-        rprint("[bold yellow]فایل‌های sub.txt و good_configs.txt بروزرسانی شدند.[/bold yellow]")
-    else:
-        rprint("[red]هیچ کانفیگ سالمی پیدا نشد![/red]")
+    write_outputs(picked)
+    log(f"wrote {len(picked)} nodes, fastest {good[0][0]:.0f} ms")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
